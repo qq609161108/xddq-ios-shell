@@ -171,7 +171,8 @@ final class LocalWebServer {
             try? handle.close(); connection.cancel(); return
         }
         let count = Int(min(remaining, 65536))
-        guard let data = try? handle.read(upToCount: count), !data.isEmpty else {
+        let data = (try? handle.readData(ofLength: count)) ?? Data()
+        guard !data.isEmpty else {
             try? handle.close(); connection.cancel(); return
         }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
