@@ -1,12 +1,13 @@
 import UIKit
 import WebKit
 
-final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var webView: WKWebView?
-    private let serverPort: UInt16
+    private let baseURL: URL
+    private var lastDiagAlertTime: TimeInterval = 0
 
-    init(serverPort: UInt16) {
-        self.serverPort = serverPort
+    init(baseURL: URL) {
+        self.baseURL = baseURL
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -21,6 +22,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.defaultWebpagePreferences.preferredContentMode = .mobile
+        config.userContentController.add(self, name: "diag")
+        config.userContentController.addUserScript(Self.diagnosticsScript())
 
         let webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -38,9 +41,49 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.addSubview(webView)
         self.webView = webView
 
-        if let url = URL(string: "http://127.0.0.1:\(serverPort)/index.html") {
-            webView.load(URLRequest(url: url))
-        }
+        let url = baseURL.appendingPathComponent("index.html")
+        webView.load(URLRequest(url: url))
+    }
+
+    // Surfaces JS/XHR failures as on-screen alerts; silent when the game is healthy.
+    private static func diagnosticsScript() -> WKUserScript {
+        let js = """
+        (function(){
+          function send(m){try{window.webkit.messageHandlers.diag.postMessage(String(m).slice(0,600))}catch(e){}}
+          window.addEventListener('error',function(e){
+            if(e&&e.target&&(e.target.src||e.target.href))return;
+            send('JS错误: '+(e.message||'?')+' @'+((e.filename||'').split('/').pop())+':'+(e.lineno||0));
+          },true);
+          window.addEventListener('unhandledrejection',function(e){
+            var r=e.reason;send('Promise错误: '+((r&&(r.message||r))||'?'));
+          });
+          var o=XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open=function(m,u){this.__dU=u;this.__dM=m;return o.apply(this,arguments)};
+          var s=XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.send=function(){
+            var x=this;
+            this.addEventListener('error',function(){send('XHR失败: '+x.__dM+' '+x.__dU+' status='+(x.status||0))});
+            this.addEventListener('timeout',function(){send('XHR超时: '+x.__dM+' '+x.__dU)});
+            return s.apply(this,arguments);
+          };
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "diag", let body = message.body as? String, !body.isEmpty else { return }
+        NSLog("[XDDQ-DIAG] %@", body)
+        let now = Date().timeIntervalSince1970
+        guard now - lastDiagAlertTime > 2.5 else { return }
+        lastDiagAlertTime = now
+        let alert = UIAlertController(title: "网络诊断", message: String(body.prefix(600)), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "复制信息", style: .default) { _ in
+            UIPasteboard.general.string = body
+        })
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        present(alert, animated: true)
     }
 
     override var prefersStatusBarHidden: Bool { true }

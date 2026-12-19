@@ -6,15 +6,70 @@ final class LocalWebServer {
     private let queue = DispatchQueue(label: "local.web.server", attributes: .concurrent)
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
+    private(set) var host: String = "127.0.0.1"
 
     init(root: URL) {
         self.root = root.standardizedFileURL
     }
 
+    // Pages served from a loopback URL are treated as secure contexts by WebKit,
+    // which then blocks XHR/WebSocket to plain-http game servers as mixed content.
+    // Serving from the device's own LAN/cellular IP keeps the origin non-secure
+    // (still on-device traffic) so those requests are allowed.
+    static func primaryIPv4Address() -> String? {
+        var best: (ip: String, priority: Int)?
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0 else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var p = ifaddr
+        while let cur = p {
+            let ifa = cur.pointee
+            if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count),
+                               nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    let name = String(cString: ifa.ifa_name)
+                    let priority: Int
+                    if name == "en0" { priority = 100 }
+                    else if name.hasPrefix("en") { priority = 80 }
+                    else if name.hasPrefix("pdp_ip") { priority = 60 }
+                    else if name == "lo0" { priority = 10 }
+                    else { priority = 20 }
+                    if !ip.hasPrefix("169.254."), best == nil || priority > best!.priority {
+                        best = (ip, priority)
+                    }
+                }
+            }
+            p = cur.pointee.ifa_next
+        }
+        return best?.ip
+    }
+
     func start() throws -> UInt16 {
+        host = Self.primaryIPv4Address() ?? "127.0.0.1"
+        guard let baseIP = IPv4Address(host) else {
+            throw NSError(domain: "LocalWebServer", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "bad ip \(host)"])
+        }
+        var lastError: Error?
+        for offset in 0..<20 {
+            guard let wanted = NWEndpoint.Port(rawValue: 31613 + UInt16(offset)) else { continue }
+            do {
+                port = try startListener(ip: baseIP, wanted: wanted)
+                return port
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? NSError(domain: "LocalWebServer", code: -1,
+                                   userInfo: [NSLocalizedDescriptionKey: "no free port"])
+    }
+
+    private func startListener(ip: IPv4Address, wanted: NWEndpoint.Port) throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(ip), port: wanted)
         let listener = try NWListener(using: params)
         self.listener = listener
         listener.newConnectionHandler = { [weak self] connection in
@@ -43,7 +98,6 @@ final class LocalWebServer {
         guard readyPort != 0 else {
             throw NSError(domain: "LocalWebServer", code: -1, userInfo: [NSLocalizedDescriptionKey: "no port"])
         }
-        port = readyPort
         return readyPort
     }
 
@@ -84,11 +138,26 @@ final class LocalWebServer {
         var rawPath = String(parts[1])
 
         var rangeHeader: String?
+        var hostHeader: String?
         for line in text.components(separatedBy: "\r\n").dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             if name == "range" {
-                rangeHeader = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                rangeHeader = value
+            } else if name == "host" {
+                hostHeader = value
+            }
+        }
+
+        // Only serve the app itself, not other devices on the LAN.
+        if let hostHeader = hostHeader {
+            let lower = hostHeader.lowercased()
+            let allowed: Set<String> = ["\(host):\(port)", "\(host)", "127.0.0.1:\(port)",
+                                        "127.0.0.1", "localhost:\(port)", "localhost"]
+            if !allowed.contains(lower) {
+                sendSimple(connection, status: "403 Forbidden")
+                return
             }
         }
 
