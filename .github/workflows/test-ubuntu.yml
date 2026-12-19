@@ -1,0 +1,14 @@
+name: Ubuntu Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hello
+        run: echo ok && uname -a
