@@ -48,15 +48,11 @@ final class LocalWebServer {
 
     func start() throws -> UInt16 {
         host = Self.primaryIPv4Address() ?? "127.0.0.1"
-        guard let baseIP = IPv4Address(host) else {
-            throw NSError(domain: "LocalWebServer", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "bad ip \(host)"])
-        }
         var lastError: Error?
         for offset in 0..<20 {
             guard let wanted = NWEndpoint.Port(rawValue: 31613 + UInt16(offset)) else { continue }
             do {
-                port = try startListener(ip: baseIP, wanted: wanted)
+                port = try startListener(wanted: wanted)
                 return port
             } catch {
                 lastError = error
@@ -66,10 +62,10 @@ final class LocalWebServer {
                                    userInfo: [NSLocalizedDescriptionKey: "no free port"])
     }
 
-    private func startListener(ip: IPv4Address, wanted: NWEndpoint.Port) throws -> UInt16 {
+    private func startListener(wanted: NWEndpoint.Port) throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(ip), port: wanted)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: wanted)
         let listener = try NWListener(using: params)
         self.listener = listener
         listener.newConnectionHandler = { [weak self] connection in
