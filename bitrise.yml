@@ -1,0 +1,47 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+workflows:
+  build-ipa:
+    steps:
+      - activate-ssh-key@4:
+          run_if: '{{getenv "SSH_RSA_PRIVATE_KEY" | ne ""}}'
+      - git-clone@8: {}
+      - script@1:
+          title: Install XcodeGen
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -exo pipefail
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+                mkdir -p Resources/web && touch Resources/web/.keep
+      - script@1:
+          title: Build unsigned IPA
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -exo pipefail
+                xcodegen generate
+                xcodebuild \
+                  -project XDDQ.xcodeproj \
+                  -scheme XDDQ \
+                  -configuration Release \
+                  -sdk iphoneos \
+                  -derivedDataPath dd \
+                  CODE_SIGNING_ALLOWED=NO \
+                  CODE_SIGNING_REQUIRED=NO \
+                  CODE_SIGN_IDENTITY="" \
+                  AD_HOC_CODE_SIGNING_ALLOWED=NO \
+                  clean build
+                APP="dd/Build/Products/Release-iphoneos/XDDQ.app"
+                test -d "$APP"
+                mkdir -p Payload
+                cp -Rc "$APP" Payload/ || cp -R "$APP" Payload/
+                rm -rf dd
+                zip -qry XDDQ.ipa Payload
+                rm -rf Payload
+                ls -lh XDDQ.ipa
+      - deploy-to-bitrise-io@2:
+          inputs:
+            - deploy_path: XDDQ.ipa
+            - is_compress: "false"

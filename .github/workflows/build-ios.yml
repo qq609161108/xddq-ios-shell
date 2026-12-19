@@ -1,0 +1,58 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Create placeholder web folder (resources injected locally later)
+        run: mkdir -p Resources/web && touch Resources/web/.keep
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project XDDQ.xcodeproj \
+            -scheme XDDQ \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package IPA
+        run: |
+          APP="dd/Build/Products/Release-iphoneos/XDDQ.app"
+          test -d "$APP"
+          mkdir -p Payload
+          cp -Rc "$APP" Payload/ || cp -R "$APP" Payload/
+          rm -rf dd
+          zip -qry XDDQ.ipa Payload
+          rm -rf Payload
+          ls -lh XDDQ.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: XDDQ-ipa
+          path: XDDQ.ipa
+          retention-days: 14
+          compression-level: 0

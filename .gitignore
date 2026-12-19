@@ -1,0 +1,10 @@
+.DS_Store
+/dd/
+/build/
+/Payload/
+/DerivedData/
+/Resources/web/
+*.ipa
+*.xcodeproj
+xcuserdata/
+*.sh
