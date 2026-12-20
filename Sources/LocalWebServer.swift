@@ -7,9 +7,22 @@ final class LocalWebServer {
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
     private(set) var host: String = "127.0.0.1"
+    // Backend game server address. Read once from web/server_ip.txt so the IPA's
+    // target server can be changed by editing one small text file (no rebuild,
+    // no binary patching, the game's original phpApiUrl constant stays untouched
+    // so scene skins / the tree keep rendering).
+    private(set) var backendHost: String = LocalWebServer.defaultBackendHost
+    static let defaultBackendHost = "1.15.228.167"
 
     init(root: URL) {
         self.root = root.standardizedFileURL
+        if let raw = try? String(contentsOf: self.root.appendingPathComponent("server_ip.txt"), encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let allowed = CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-")
+            if !trimmed.isEmpty, trimmed.count <= 100, trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) {
+                backendHost = trimmed
+            }
+        }
     }
 
     // Bind to loopback only. Loopback needs no Local Network permission (so no
@@ -184,7 +197,7 @@ final class LocalWebServer {
         let head = buffer.subdata(in: 0..<range.lowerBound)
         let rest = buffer.subdata(in: range.upperBound..<buffer.count)
         guard let text = String(data: head, encoding: .utf8),
-              let (payload, port) = Self.rewriteTunnelHeader(text) else {
+              let (payload, port) = self.rewriteTunnelHeader(text) else {
             sendSimple(connection, status: "400 Bad Request"); return
         }
         var contentLength = 0
@@ -216,7 +229,7 @@ final class LocalWebServer {
         }
     }
 
-    static func rewriteTunnelHeader(_ head: String) -> (payload: Data, port: UInt16)? {
+    func rewriteTunnelHeader(_ head: String) -> (payload: Data, port: UInt16)? {
         var lines = head.components(separatedBy: "\r\n")
         let parts = lines[0].split(separator: " ")
         guard parts.count >= 3 else { return nil }
@@ -243,7 +256,7 @@ final class LocalWebServer {
             // Mirror the values the Android WebView sent, in case the backend
             // validates Origin/Referer.
             if lower.hasPrefix("host:") {
-                outLines.append("Host: 1.15.228.167:\(backendPort)")
+                outLines.append("Host: \(backendHost):\(backendPort)")
             } else if lower.hasPrefix("origin:") {
                 outLines.append("Origin: https://appassets.androidplatform.net")
             } else if lower.hasPrefix("referer:") {
@@ -267,8 +280,8 @@ final class LocalWebServer {
         guard let backendPort = NWEndpoint.Port(rawValue: port) else {
             sendSimple(client, status: "502 Bad Gateway"); return
         }
-        NSLog("[XDDQ-TUNNEL] -> 1.15.228.167:%d", port)
-        let backend = NWConnection(host: NWEndpoint.Host("1.15.228.167"), port: backendPort, using: .tcp)
+        NSLog("[XDDQ-TUNNEL] -> %@:%d", backendHost, port)
+        let backend = NWConnection(host: NWEndpoint.Host(backendHost), port: backendPort, using: .tcp)
         let stateLock = NSLock()
         var isConnected = false
         queue.asyncAfter(deadline: .now() + 10) { [weak self] in

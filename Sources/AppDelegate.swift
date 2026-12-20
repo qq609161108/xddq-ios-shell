@@ -19,7 +19,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             let baseURL = URL(string: "http://\(server.host):\(port)")!
             let gameVC = GameViewController(baseURL: baseURL)
             window.rootViewController = gameVC
-            LocalWebServer.probeOutbound(host: "1.15.228.167", port: 8001) { result in
+            LocalWebServer.probeOutbound(host: server.backendHost, port: 8001) { result in
                 gameVC.setProbeResult(result)
             }
         } catch {
