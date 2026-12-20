@@ -104,8 +104,8 @@ jobs:
 
       - name: Verify tunnel (HTTP API through native socket)
         run: |
-          export IP=$(ipconfig getifaddr en0)
-          echo "Runner IP: $IP"
+          export IP=127.0.0.1
+          echo "Runner IP: $IP (app binds loopback only)"
           echo "--- static file ---"
           curl -s -o /dev/null -w "%{http_code}\n" "http://$IP:31613/.keep"
           curl -sf -o /dev/null "http://$IP:31613/.keep" || { echo "FAIL: static serve"; exit 1; }
@@ -114,6 +114,10 @@ jobs:
           echo "$BODY" | head -c 200
           echo
           echo "$BODY" | grep -q '"code"' || { echo "FAIL: announce through tunnel"; exit 1; }
+          echo "--- tunnel response must force Connection: close (V3 keep-alive bug) ---"
+          curl -s -D - -o /dev/null --max-time 20 "http://$IP:31613/api/8001/announce" | tr -d '\r' | grep -qi '^connection: close' || { echo "FAIL: tunneled response kept keep-alive"; exit 1; }
+          echo "--- static file still served right after a tunneled response ---"
+          curl -sf -o /dev/null "http://$IP:31613/.keep" || { echo "FAIL: static serve after tunnel"; exit 1; }
           echo "--- tunnel /api/8001/serverlist ---"
           BODY=$(curl -sf --max-time 20 "http://$IP:31613/api/8001/serverlist?plat=2&channel=2&account=citest&apitoken=abc")
           echo "$BODY" | head -c 200
@@ -122,7 +126,7 @@ jobs:
 
       - name: Verify tunnel (WebSocket + nano handshake)
         run: |
-          export IP=$(ipconfig getifaddr en0)
+          export IP=127.0.0.1
           node -e '
           const net = require("net");
           const sock = net.connect(31613, process.env.IP);

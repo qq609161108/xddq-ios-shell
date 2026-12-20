@@ -12,10 +12,9 @@ final class LocalWebServer {
         self.root = root.standardizedFileURL
     }
 
-    // Pages served from a loopback URL are treated as secure contexts by WebKit,
-    // which then blocks XHR/WebSocket to plain-http game servers as mixed content.
-    // Serving from the device's own LAN/cellular IP keeps the origin non-secure
-    // (still on-device traffic) so those requests are allowed.
+    // Bind to loopback only. Loopback needs no Local Network permission (so no
+    // first-launch prompt / black screen), works with Wi-Fi off, and the origin
+    // can never change. All game traffic goes through the same-origin tunnel below.
     static func primaryIPv4Address() -> String? {
         var best: (ip: String, priority: Int)?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -47,7 +46,7 @@ final class LocalWebServer {
     }
 
     func start() throws -> UInt16 {
-        host = Self.primaryIPv4Address() ?? "127.0.0.1"
+        host = "127.0.0.1"
         var lastError: Error?
         for offset in 0..<20 {
             guard let wanted = NWEndpoint.Port(rawValue: 31613 + UInt16(offset)) else { continue }
@@ -249,6 +248,13 @@ final class LocalWebServer {
                 outLines.append("Origin: https://appassets.androidplatform.net")
             } else if lower.hasPrefix("referer:") {
                 outLines.append("Referer: https://appassets.androidplatform.net/")
+            } else if lower.hasPrefix("connection:") {
+                // WebSocket upgrade must keep "Connection: Upgrade"; everything
+                // else is forced to close so the backend ends the socket after
+                // one response (no lingering keep-alive to confuse clients).
+                outLines.append(lower.contains("upgrade") ? line : "Connection: close")
+            } else if lower.hasPrefix("keep-alive:") || lower.hasPrefix("proxy-connection:") {
+                continue
             } else {
                 outLines.append(line)
             }
@@ -279,7 +285,7 @@ final class LocalWebServer {
                 stateLock.lock(); isConnected = true; stateLock.unlock()
                 backend.send(content: payload, completion: .contentProcessed { error in
                     if error != nil { client.cancel(); backend.cancel(); return }
-                    Self.pipe(client, backend)
+                    Self.relayFirstResponse(backend: backend, client: client)
                 })
             case .failed(let error):
                 NSLog("[XDDQ-TUNNEL] backend %d failed: %@", port, String(describing: error))
@@ -290,6 +296,45 @@ final class LocalWebServer {
             }
         }
         backend.start(queue: queue)
+    }
+
+    // Reads the first chunk of the backend response, rewrites its headers so a
+    // normal HTTP response always carries "Connection: close" (V3 bug: keeping
+    // the backend's keep-alive made WebKit pool the local socket and send later
+    // same-origin requests - static files, other API ports - into this tunnel,
+    // where nginx answered 404 and the game froze on its loading screen).
+    // 101 Switching Protocols (WebSocket upgrade) is forwarded untouched.
+    private static func relayFirstResponse(backend: NWConnection, client: NWConnection) {
+        backend.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+            guard let data = data, !data.isEmpty else {
+                client.cancel(); backend.cancel(); return
+            }
+            let first = patchResponseHead(data) ?? data
+            client.send(content: first, completion: .contentProcessed { err in
+                if err != nil { client.cancel(); backend.cancel(); return }
+                Self.pipe(client, backend)
+            })
+        }
+    }
+
+    static func patchResponseHead(_ chunk: Data) -> Data? {
+        guard let range = chunk.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        guard let head = String(data: chunk.subdata(in: 0..<range.lowerBound), encoding: .isoLatin1) else { return nil }
+        let lines = head.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { return nil }
+        if statusLine.contains(" 101") { return nil }   // WebSocket upgrade
+        var out: [String] = [statusLine]
+        for line in lines.dropFirst() {
+            let lower = line.lowercased()
+            if lower.hasPrefix("connection:") || lower.hasPrefix("keep-alive:") || lower.hasPrefix("proxy-connection:") {
+                continue
+            }
+            out.append(line)
+        }
+        out.append("Connection: close")
+        var result = Data((out.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        result.append(chunk.subdata(in: range.upperBound..<chunk.count))
+        return result
     }
 
     private static func pipe(_ a: NWConnection, _ b: NWConnection) {

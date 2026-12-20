@@ -128,7 +128,28 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView.reload()
     }
 
+    private var retryCount = 0
+
+    private func retryLoad(_ webView: WKWebView) {
+        retryCount += 1
+        guard retryCount <= 8 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak webView] in
+            guard let self = self, let webView = webView else { return }
+            webView.load(URLRequest(url: self.baseURL.appendingPathComponent("index.html")))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        retryCount = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        NSLog("[XDDQ] provisional navigation failed: %@", String(describing: error))
+        retryLoad(webView)
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        webView.reload()
+        NSLog("[XDDQ] navigation failed: %@", String(describing: error))
+        retryLoad(webView)
     }
 }

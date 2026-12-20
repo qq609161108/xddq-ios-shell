@@ -36,9 +36,12 @@
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<!-- IMPORTANT: do NOT add NSAllowsLocalNetworking here. On iOS 10+ its
+		     presence makes iOS ignore NSAllowsArbitraryLoads, which silently
+		     blocks plain-HTTP XHR in WKWebView (that was the V1/V2 bug). -->
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
-		<key>NSAllowsLocalNetworking</key>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
