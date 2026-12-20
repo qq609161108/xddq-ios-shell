@@ -149,13 +149,166 @@ final class LocalWebServer {
             if let data = data { buffer.append(data) }
             if let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let header = buffer.subdata(in: 0..<range.lowerBound)
-                self.respond(connection, header: header)
+                if Self.isTunnelPath(header) {
+                    self.proxyRequest(connection, buffer: buffer)
+                } else {
+                    self.respond(connection, header: header)
+                }
             } else if isComplete || error != nil || buffer.count > 1_000_000 {
                 connection.cancel()
             } else {
                 self.receiveRequest(connection, buffer: buffer)
             }
         }
+    }
+
+    private static func isTunnelPath(_ header: Data) -> Bool {
+        guard let text = String(data: header, encoding: .utf8),
+              let requestLine = text.components(separatedBy: "\r\n").first else { return false }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return false }
+        let p = String(parts[1])
+        return p.hasPrefix("/api/") || p.hasPrefix("/ws/")
+    }
+
+    // Same-origin tunnel: /api/<port>/... and /ws/<port>/... are piped byte-for-byte
+    // to 1.15.228.167:<port> over a native socket. WebKit sees only same-origin
+    // requests, so mixed-content, ATS and CORS layers never apply. Raw piping also
+    // carries WebSocket upgrades and frames without frame-level parsing.
+    private func proxyRequest(_ connection: NWConnection, buffer: Data) {
+        guard let range = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            readMore(connection, buffer: buffer) { [weak self] conn, buf in
+                self?.proxyRequest(conn, buffer: buf)
+            }
+            return
+        }
+        let head = buffer.subdata(in: 0..<range.lowerBound)
+        let rest = buffer.subdata(in: range.upperBound..<buffer.count)
+        guard let text = String(data: head, encoding: .utf8),
+              let (payload, port) = Self.rewriteTunnelHeader(text) else {
+            sendSimple(connection, status: "400 Bad Request"); return
+        }
+        var contentLength = 0
+        for line in text.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "content-length" {
+                contentLength = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+        }
+        if buffer.count < range.upperBound + contentLength {
+            readMore(connection, buffer: buffer) { [weak self] conn, buf in
+                self?.proxyRequest(conn, buffer: buf)
+            }
+            return
+        }
+        var out = payload
+        out.append(rest)
+        tunnel(connection, payload: out, port: port)
+    }
+
+    private func readMore(_ connection: NWConnection, buffer: Data,
+                          handler: @escaping (NWConnection, Data) -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+            if isComplete || error != nil { connection.cancel(); return }
+            var b = buffer
+            if let data = data { b.append(data) }
+            handler(connection, b)
+        }
+    }
+
+    static func rewriteTunnelHeader(_ head: String) -> (payload: Data, port: UInt16)? {
+        var lines = head.components(separatedBy: "\r\n")
+        let parts = lines[0].split(separator: " ")
+        guard parts.count >= 3 else { return nil }
+        let rawPath = String(parts[1])
+        let prefix: String
+        if rawPath.hasPrefix("/api/") { prefix = "/api/" }
+        else if rawPath.hasPrefix("/ws/") { prefix = "/ws/" }
+        else { return nil }
+        let after = rawPath.dropFirst(prefix.count)
+        let portStr: String
+        let inner: String
+        if let slash = after.firstIndex(of: "/") {
+            portStr = String(after[..<slash])
+            inner = String(after[slash...])
+        } else {
+            portStr = String(after)
+            inner = "/"
+        }
+        guard let backendPort = UInt16(portStr), backendPort > 0 else { return nil }
+        lines[0] = "\(parts[0]) \(inner) \(parts[2])"
+        var outLines = [lines[0]]
+        for line in lines.dropFirst() {
+            let lower = line.lowercased()
+            // Mirror the values the Android WebView sent, in case the backend
+            // validates Origin/Referer.
+            if lower.hasPrefix("host:") {
+                outLines.append("Host: 1.15.228.167:\(backendPort)")
+            } else if lower.hasPrefix("origin:") {
+                outLines.append("Origin: https://appassets.androidplatform.net")
+            } else if lower.hasPrefix("referer:") {
+                outLines.append("Referer: https://appassets.androidplatform.net/")
+            } else {
+                outLines.append(line)
+            }
+        }
+        let data = Data(outLines.joined(separator: "\r\n").utf8) + Data("\r\n\r\n".utf8)
+        return (data, backendPort)
+    }
+
+    private func tunnel(_ client: NWConnection, payload: Data, port: UInt16) {
+        guard let backendPort = NWEndpoint.Port(rawValue: port) else {
+            sendSimple(client, status: "502 Bad Gateway"); return
+        }
+        NSLog("[XDDQ-TUNNEL] -> 1.15.228.167:%d", port)
+        let backend = NWConnection(host: NWEndpoint.Host("1.15.228.167"), port: backendPort, using: .tcp)
+        let stateLock = NSLock()
+        var isConnected = false
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            stateLock.lock(); let connected = isConnected; stateLock.unlock()
+            guard !connected else { return }
+            if backend.state != .ready {
+                self?.sendSimple(client, status: "504 Gateway Timeout")
+                client.cancel(); backend.cancel()
+            }
+        }
+        backend.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                stateLock.lock(); isConnected = true; stateLock.unlock()
+                backend.send(content: payload, completion: .contentProcessed { error in
+                    if error != nil { client.cancel(); backend.cancel(); return }
+                    Self.pipe(client, backend)
+                })
+            case .failed(let error):
+                NSLog("[XDDQ-TUNNEL] backend %d failed: %@", port, String(describing: error))
+                self?.sendSimple(client, status: "502 Bad Gateway")
+                client.cancel()
+            default:
+                break
+            }
+        }
+        backend.start(queue: queue)
+    }
+
+    private static func pipe(_ a: NWConnection, _ b: NWConnection) {
+        func forward(_ from: NWConnection, _ to: NWConnection) {
+            from.receive(minimumIncompleteLength: 1, maximumLength: 262144) { data, _, isComplete, error in
+                if let data = data, !data.isEmpty {
+                    to.send(content: data, completion: .contentProcessed { err in
+                        if err != nil { a.cancel(); b.cancel(); return }
+                        forward(from, to)
+                    })
+                } else if error != nil || isComplete {
+                    a.cancel(); b.cancel()
+                } else {
+                    forward(from, to)
+                }
+            }
+        }
+        forward(a, b)
+        forward(b, a)
     }
 
     private func respond(_ connection: NWConnection, header: Data) {
