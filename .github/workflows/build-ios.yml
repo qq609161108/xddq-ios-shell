@@ -56,3 +56,135 @@ jobs:
           path: XDDQ.ipa
           retention-days: 14
           compression-level: 0
+
+  verify-simulator:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Create placeholder web folder
+        run: mkdir -p Resources/web && touch Resources/web/.keep
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build for simulator
+        run: |
+          xcodebuild \
+            -project XDDQ.xcodeproj \
+            -scheme XDDQ \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -derivedDataPath ddsim \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Boot simulator and launch app
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE '[A-F0-9-]{36}')
+          echo "Using simulator $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          APP="ddsim/Build/Products/Debug-iphonesimulator/XDDQ.app"
+          test -d "$APP"
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" com.jianghu.jhdyggg
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          sleep 12
+
+      - name: Verify tunnel (HTTP API through native socket)
+        run: |
+          export IP=$(ipconfig getifaddr en0)
+          echo "Runner IP: $IP"
+          echo "--- static file ---"
+          curl -s -o /dev/null -w "%{http_code}\n" "http://$IP:31613/.keep"
+          curl -sf -o /dev/null "http://$IP:31613/.keep" || { echo "FAIL: static serve"; exit 1; }
+          echo "--- tunnel /api/8001/announce ---"
+          BODY=$(curl -sf --max-time 20 "http://$IP:31613/api/8001/announce")
+          echo "$BODY" | head -c 200
+          echo
+          echo "$BODY" | grep -q '"code"' || { echo "FAIL: announce through tunnel"; exit 1; }
+          echo "--- tunnel /api/8001/serverlist ---"
+          BODY=$(curl -sf --max-time 20 "http://$IP:31613/api/8001/serverlist?plat=2&channel=2&account=citest&apitoken=abc")
+          echo "$BODY" | head -c 200
+          echo
+          echo "$BODY" | grep -q '"server_list"' || { echo "FAIL: serverlist through tunnel"; exit 1; }
+
+      - name: Verify tunnel (WebSocket + nano handshake)
+        run: |
+          export IP=$(ipconfig getifaddr en0)
+          node -e '
+          const net = require("net");
+          const sock = net.connect(31613, process.env.IP);
+          let upgraded = false, buf = Buffer.alloc(0);
+          sock.on("connect", () => {
+            sock.write("GET /ws/3251/ser HTTP/1.1\r\nHost: " + process.env.IP + ":31613\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+          });
+          sock.on("data", (d) => {
+            buf = Buffer.concat([buf, d]);
+            if (!upgraded) {
+              const i = buf.indexOf("\r\n\r\n");
+              if (i < 0) return;
+              if (!/HTTP\/1\.1 101/.test(buf.slice(0, i).toString())) { console.log("FAIL: no 101"); process.exit(1); }
+              console.log("WS 101 OK");
+              upgraded = true; buf = buf.slice(i + 4);
+              sendNano(0x01, Buffer.from(JSON.stringify({ sys: { clientVersion: "ci" } })));
+            }
+            drain();
+          });
+          function drain() {
+            for (;;) {
+              if (buf.length < 2) return;
+              const op = buf[0] & 0x0f;
+              let len = buf[1] & 0x7f, off = 2;
+              if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+              else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+              if (buf.length < off + len) return;
+              const p = buf.slice(off, off + len); buf = buf.slice(off + len);
+              if (op === 0x8) { console.log("FAIL: server closed"); process.exit(1); }
+              if (op === 0x2 || op === 0x1) nano(p);
+            }
+          }
+          function nano(p) {
+            if (p.length < 4) return;
+            const typ = p[0], n = (p[1] << 16) | (p[2] << 8) | p[3];
+            const body = p.slice(4, 4 + n);
+            if (typ === 0x01) {
+              const ack = JSON.parse(body.toString());
+              console.log("NANO HANDSHAKE ACK code=" + ack.code);
+              if (ack.code !== 200) { console.log("FAIL: bad code"); process.exit(1); }
+              sendNano(0x02, Buffer.alloc(0));
+              console.log("HandshakeAck sent - WS TUNNEL VERIFY PASS");
+              process.exit(0);
+            }
+          }
+          function sendNano(typ, data) {
+            const hdr = Buffer.from([typ, (data.length >> 16) & 0xff, (data.length >> 8) & 0xff, data.length & 0xff]);
+            sendWs(0x2, Buffer.concat([hdr, data]));
+          }
+          function sendWs(op, payload) {
+            const mask = Buffer.from([1, 2, 3, 4]);
+            const masked = Buffer.from(payload);
+            for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i % 4];
+            let ext = Buffer.alloc(0), lenByte = 0x80 | payload.length;
+            if (payload.length >= 126) { lenByte = 0x80 | 126; ext = Buffer.alloc(2); ext.writeUInt16BE(payload.length, 0); }
+            sock.write(Buffer.concat([Buffer.from([0x80 | op, lenByte]), ext, mask, masked]));
+          }
+          sock.on("error", (e) => { console.log("FAIL: " + e.message); process.exit(1); });
+          setTimeout(() => { console.log("FAIL: timeout"); process.exit(1); }, 25000);
+          ' || { echo "WS verify failed"; exit 1; }
+
+      - name: Dump app logs
+        if: always()
+        run: |
+          xcrun simctl spawn "$UDID" log show --last 3m --style compact 2>/dev/null | grep -E "XDDQ" | tail -40 || true
