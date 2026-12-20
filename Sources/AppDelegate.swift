@@ -17,7 +17,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             self.server = server
             NSLog("[XDDQ] serving http://%@:%d", server.host, port)
             let baseURL = URL(string: "http://\(server.host):\(port)")!
-            window.rootViewController = GameViewController(baseURL: baseURL)
+            let gameVC = GameViewController(baseURL: baseURL)
+            window.rootViewController = gameVC
+            LocalWebServer.probeOutbound(host: "1.15.228.167", port: 8001) { result in
+                gameVC.setProbeResult(result)
+            }
         } catch {
             let label = UILabel(frame: window.bounds)
             label.autoresizingMask = [.flexibleWidth, .flexibleHeight]

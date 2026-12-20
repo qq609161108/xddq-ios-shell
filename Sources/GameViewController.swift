@@ -5,6 +5,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var webView: WKWebView?
     private let baseURL: URL
     private var lastDiagAlertTime: TimeInterval = 0
+    private var probeResult: String?
 
     init(baseURL: URL) {
         self.baseURL = baseURL
@@ -49,7 +50,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private static func diagnosticsScript() -> WKUserScript {
         let js = """
         (function(){
-          function send(m){try{window.webkit.messageHandlers.diag.postMessage(String(m).slice(0,600))}catch(e){}}
+          function send(m){try{window.webkit.messageHandlers.diag.postMessage(String(location.origin+' | '+m).slice(0,600))}catch(e){}}
           window.addEventListener('error',function(e){
             if(e&&e.target&&(e.target.src||e.target.href))return;
             send('JS错误: '+(e.message||'?')+' @'+((e.filename||'').split('/').pop())+':'+(e.lineno||0));
@@ -62,13 +63,25 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
           var s=XMLHttpRequest.prototype.send;
           XMLHttpRequest.prototype.send=function(){
             var x=this;
-            this.addEventListener('error',function(){send('XHR失败: '+x.__dM+' '+x.__dU+' status='+(x.status||0))});
+            this.addEventListener('error',function(){send('XHR失败: '+x.__dM+' '+x.__dU+' status='+(x.status||0)+' readyState='+x.readyState)});
             this.addEventListener('timeout',function(){send('XHR超时: '+x.__dM+' '+x.__dU)});
             return s.apply(this,arguments);
           };
         })();
         """
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+    }
+
+    func setProbeResult(_ result: String) {
+        probeResult = result
+        guard result != "OK" else { return }
+        NSLog("[XDDQ-PROBE] %@", result)
+        let alert = UIAlertController(
+            title: "网络检查",
+            message: "原生直连 1.15.228.167:8001 → \(result)\n\n若失败：请关闭手机上的VPN/代理软件，并确认已连接Wi-Fi或流量。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "知道了", style: .cancel))
+        present(alert, animated: true)
     }
 
     func userContentController(_ userContentController: WKUserContentController,
@@ -78,9 +91,12 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let now = Date().timeIntervalSince1970
         guard now - lastDiagAlertTime > 2.5 else { return }
         lastDiagAlertTime = now
-        let alert = UIAlertController(title: "网络诊断", message: String(body.prefix(600)), preferredStyle: .alert)
+        let probeLine = probeResult.map { "原生直连: \($0)\n" } ?? ""
+        let alert = UIAlertController(title: "网络诊断",
+                                      message: probeLine + String(body.prefix(600)),
+                                      preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "复制信息", style: .default) { _ in
-            UIPasteboard.general.string = body
+            UIPasteboard.general.string = (probeLine + body)
         })
         alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
         present(alert, animated: true)

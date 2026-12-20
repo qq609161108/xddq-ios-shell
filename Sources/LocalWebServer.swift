@@ -102,6 +102,41 @@ final class LocalWebServer {
         listener = nil
     }
 
+    // Raw TCP probe, independent of WebKit. Tests whether the OS-level network
+    // path to the game server works (network permission, VPN tunnel, Wi-Fi).
+    static func probeOutbound(host: String, port: UInt16, timeout: TimeInterval = 4,
+                              completion: @escaping (String) -> Void) {
+        guard let p = NWEndpoint.Port(rawValue: port) else {
+            completion("端口错误"); return
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
+        let queue = DispatchQueue(label: "local.web.probe")
+        let box = NSLock()
+        var finished = false
+        var waitingError: NWError?
+        let finish: (String) -> Void = { msg in
+            box.lock(); let first = !finished; finished = true; box.unlock()
+            if first {
+                conn.cancel()
+                DispatchQueue.main.async { completion(msg) }
+            }
+        }
+        queue.asyncAfter(deadline: .now() + timeout) {
+            if let e = waitingError { finish("受限:\(e)") } else { finish("超时(\(Int(timeout))秒，连接没建立)") }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready: finish("OK")
+            case .failed(let error): finish("失败:\(error)")
+            case .waiting(let error):
+                box.lock(); waitingError = error; box.unlock()
+            case .cancelled: break
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
     private func handle(_ connection: NWConnection) {
         connection.start(queue: queue)
         receiveRequest(connection, buffer: Data())
